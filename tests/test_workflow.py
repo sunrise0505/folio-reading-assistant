@@ -68,6 +68,30 @@ def client(tmp_path):
         yield test_client
 
 
+def test_article_favorite_persists_and_is_removed_with_article(tmp_path):
+    db = tmp_path / "reader.sqlite3"
+    with TestClient(create_app(db)) as client:
+        first, second, *_ = client.get("/api/articles").json()
+        path = f"/api/articles/{first['id']}"
+        assert first["favorite"] is False
+        assert second["favorite"] is False
+        for _ in range(2):
+            response = client.patch(f"{path}/favorite", json={"favorite": True})
+            assert response.status_code == 200
+            assert response.json() == {"favorite": True}
+
+    with TestClient(create_app(db)) as client:
+        assert [article["id"] for article in client.get("/api/articles").json() if article["favorite"]] == [first["id"]]
+        assert client.get(path).json()["favorite"] is True
+        assert client.patch(f"{path}/favorite", json={"favorite": False}).json() == {"favorite": False}
+        assert client.get(path).json()["favorite"] is False
+        assert client.patch(f"{path}/favorite", json={"favorite": True}).status_code == 200
+        assert client.delete(path).status_code == 204
+        assert all(article["id"] != first["id"] for article in client.get("/api/articles").json())
+        assert client.get(path).json()["favorite"] is False
+        assert client.patch(f"{path}/favorite", json={"favorite": True}).status_code == 404
+
+
 def test_markdown_and_vocabulary_edit_delete(client):
     result = client.post("/api/articles", json={
         "title": "Report", "format": "md",
