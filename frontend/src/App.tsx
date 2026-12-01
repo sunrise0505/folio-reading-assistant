@@ -13,6 +13,16 @@ import type { VocabularyFilters } from './vocabulary'
 import { Button, Empty, IconButton, Modal, PageHeading, SearchField, Tag } from './ui'
 
 type View = 'library' | 'vocabulary' | 'review' | 'activity'
+const articleFilters = ['全部文章', '未读完', '已读完', '已收藏'] as const
+type ArticleFilter = typeof articleFilters[number]
+const articleSorts = {
+  default: '默认顺序',
+  newest: '最近添加',
+  shortest: '从短到长',
+  easiest: '难度从低到高',
+} as const
+type ArticleSort = keyof typeof articleSorts
+
 const tabs = [
   { key: 'library', label: '文章库' },
   { key: 'vocabulary', label: '生词本' },
@@ -20,29 +30,51 @@ const tabs = [
   { key: 'activity', label: '打卡' },
 ] as const
 
-function ArticleLibrary({ articles, activity, count, dueCount, onOpen, onImport, onNavigate, onRemove }: {
+function ArticleLibrary({ articles, activity, count, dueCount, filter, sort, onFilter, onSort, onOpen, onImport, onNavigate, onRemove, onFavorite }: {
   articles: Article[]; activity?: Activity; count: number; dueCount: number
+  filter: ArticleFilter; sort: ArticleSort
+  onFilter: (filter: ArticleFilter) => void; onSort: (sort: ArticleSort) => void
   onOpen: (id: number) => void; onImport: () => void; onNavigate: (view: View) => void
   onRemove: (id: number) => void
+  onFavorite: (id: number, favorite: boolean) => Promise<void>
 }) {
-  const [filter, setFilter] = useState('全部文章')
   const [search, setSearch] = useState('')
   const [source, setSource] = useState('')
   const [exam, setExam] = useState('')
   const [deleting, setDeleting] = useState<Article>()
   const [removing, setRemoving] = useState(false)
   const [removeError, setRemoveError] = useState('')
+  const [favoritePending, setFavoritePending] = useState<number[]>([])
+  const [favoriteError, setFavoriteError] = useState('')
   const sources = Array.from(new Set(articles.map(article => article.source || '未注明来源'))).sort()
   const activeSource = sources.includes(source) ? source : ''
+  const query = search.trim().toLowerCase()
   const matching = articles.filter(article => {
-    const inFilter = filter === '全部文章' || (filter === '已读完' ? article.completed_on : !article.completed_on)
-    return inFilter && (!activeSource || (article.source || '未注明来源') === activeSource) &&
+    if (filter === '已收藏' && !article.favorite) return false
+    if (filter === '已读完' && !article.completed_on) return false
+    if (filter === '未读完' && article.completed_on) return false
+    return (!activeSource || (article.source || '未注明来源') === activeSource) &&
       (!exam || article.difficulty.exam === exam) &&
-      [article.title, article.subtitle, article.category, article.source].join(' ').toLowerCase().includes(search.trim().toLowerCase())
+      [article.title, article.subtitle, article.category, article.source].join(' ').toLowerCase().includes(query)
   })
+  if (sort === 'newest') matching.sort((a, b) => b.id - a.id)
+  if (sort === 'shortest') matching.sort((a, b) => a.difficulty.word_count - b.difficulty.word_count)
+  if (sort === 'easiest') matching.sort((a, b) => a.difficulty.stars - b.difficulty.stars)
   const inProgress = articles.findLast(article => !article.completed_on && article.paragraph > 0)
-  const spotlight = matching.length >= 3 && filter === '全部文章' && !search.trim() && !activeSource && !exam
+  const spotlight = matching.length >= 3 && filter === '全部文章' && sort === 'default' && !query && !activeSource && !exam
   const archive = spotlight ? matching.slice(3) : matching
+
+  async function toggleFavorite(article: Article) {
+    setFavoritePending(current => [...current, article.id])
+    setFavoriteError('')
+    try {
+      await onFavorite(article.id, !article.favorite)
+    } catch (failure) {
+      setFavoriteError(`无法更新《${article.title}》的收藏。 ${errorText(failure)}`)
+    } finally {
+      setFavoritePending(current => current.filter(id => id !== article.id))
+    }
+  }
 
   function cardProps(article: Article) {
     return {
@@ -50,6 +82,8 @@ function ArticleLibrary({ articles, activity, count, dueCount, onOpen, onImport,
       image: articleCoverImage(article),
       onOpen: () => onOpen(article.id),
       onRemove: () => { setRemoveError(''); setDeleting(article) },
+      onFavorite: () => void toggleFavorite(article),
+      favoritePending: favoritePending.includes(article.id),
     }
   }
 
@@ -87,19 +121,26 @@ function ArticleLibrary({ articles, activity, count, dueCount, onOpen, onImport,
             <option value="">全部难度</option>
             {examLevels.map(value => <option key={value}>{value}</option>)}
           </select></label>
+          <label>排序<select aria-label="文章排序" value={sort} onChange={event => onSort(event.target.value as ArticleSort)}>
+            {Object.entries(articleSorts).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select></label>
         </div>
-        <div className="filter-row library-status-filters" aria-label="按阅读状态筛选" role="group">{['全部文章', '未读完', '已读完'].map(label =>
-          <button key={label} className={filter === label ? 'selected' : ''} aria-pressed={filter === label} onClick={() => setFilter(label)}>{label}</button>
+        <div className="filter-row library-status-filters" aria-label="按阅读或收藏状态筛选" role="group">{articleFilters.map(label =>
+          <button key={label} className={filter === label ? 'selected' : ''} aria-pressed={filter === label} onClick={() => onFilter(label)}>{label}</button>
         )}</div>
       </div>
       <div className="catalog-results">
+        {favoriteError && <p className="form-error" role="alert">{favoriteError}</p>}
         {spotlight && <ul className="article-list article-list--spread">
           <FeaturedArticleCard {...cardProps(matching[0])} />
           {matching.slice(1, 3).map(article => <ArticleCard key={article.id} {...cardProps(article)} variant="secondary" />)}
         </ul>}
-        {!matching.length && <Empty title={articles.length ? '没有符合条件的文章' : '文章库还是空的'}
+        {!matching.length && <Empty title={
+          filter === '已收藏' && !articles.some(article => article.favorite) ? '还没有收藏文章' :
+            articles.length ? '没有符合条件的文章' : '文章库还是空的'
+        }
           illustration={<ArticleCover category="文化与生活" label="Folio" />}>
-          {articles.length ? <Button variant="text" onClick={() => { setSearch(''); setFilter('全部文章'); setSource(''); setExam('') }}>查看全部文章</Button> :
+          {articles.length ? <Button variant="text" onClick={() => { setSearch(''); onFilter('全部文章'); setSource(''); setExam('') }}>查看全部文章</Button> :
             <Button variant="primary" onClick={onImport}>导入第一篇文章</Button>}
         </Empty>}
         <div className={archive.length ? 'library-lower has-archive' : 'library-lower'}>
@@ -375,6 +416,8 @@ export function App() {
   const [importing, setImporting] = useState(false)
   const [importNotice, setImportNotice] = useState('')
   const [libraryRevision, setLibraryRevision] = useState(0)
+  const [articleFilter, setArticleFilter] = useState<ArticleFilter>('全部文章')
+  const [articleSort, setArticleSort] = useState<ArticleSort>('default')
   const [loading, setLoading] = useState(true)
   const [reviewVisit, setReviewVisit] = useState(0)
   const [error, setError] = useState('')
@@ -432,6 +475,12 @@ export function App() {
     void refresh()
   }
 
+  async function setArticleFavorite(id: number, favorite: boolean) {
+    const saved = await api<{ favorite: boolean }>(`/articles/${id}/favorite`, 'PATCH', { favorite })
+    setArticles(current => current.map(article => article.id === id ? { ...article, favorite: saved.favorite } : article))
+    void refresh()
+  }
+
   return <>
     <a className="skip-link" href="#main-content">跳到主要内容</a>
     <header className="app-header">
@@ -455,6 +504,7 @@ export function App() {
           <p className="library-loading muted" role="status">正在读取文章…</p>
         </div> :
         view === 'library' ? <ArticleLibrary key={libraryRevision} articles={articles} activity={activity} count={words.length} dueCount={queue.length}
+          filter={articleFilter} sort={articleSort} onFilter={setArticleFilter} onSort={setArticleSort} onFavorite={setArticleFavorite}
           onNavigate={navigate} onOpen={id => void openArticle(id)} onImport={() => setImporting(true)} onRemove={id => {
             setArticles(previous => previous.filter(article => article.id !== id))
             void refresh()
@@ -476,6 +526,7 @@ export function App() {
       setReader(article ? { article } : undefined)
       setImportNotice(article ? '' : `已导入 ${count} 篇文章`)
       if (!article) {
+        setArticleFilter('全部文章')
         setLibraryRevision(revision => revision + 1)
         window.scrollTo(0, 0)
       }

@@ -1,4 +1,4 @@
-import { Trash2 } from 'lucide-react'
+import { Bookmark, Trash2 } from 'lucide-react'
 import type { Article } from './api'
 import { ArticleCover, articleSection } from './ArticleCover'
 import type { CoverImage } from './ArticleCover'
@@ -9,13 +9,15 @@ type ArticleCardProps = {
   image?: CoverImage
   onOpen: () => void
   onRemove: () => void
+  onFavorite: () => void
+  favoritePending: boolean
 }
 
 export function FeaturedArticleCard(props: ArticleCardProps) {
   return <ArticleCard {...props} variant="featured" />
 }
 
-export function ArticleCard({ article, image, onOpen, onRemove, variant = 'standard' }: ArticleCardProps & {
+export function ArticleCard({ article, image, onOpen, onRemove, onFavorite, favoritePending, variant = 'standard' }: ArticleCardProps & {
   variant?: 'featured' | 'secondary' | 'standard'
 }) {
   const section = article.cover_section ?? article.category
@@ -40,8 +42,15 @@ export function ArticleCard({ article, image, onOpen, onRemove, variant = 'stand
         </span> : article.paragraph > 0 && <span className="article-progress">读到第 {article.paragraph + 1} 段</span>}
       </span>
     </button>
-    <IconButton className="remove-article" aria-label={'删除文章 ' + article.title} title="删除文章" onClick={onRemove}>
-      <Trash2 size={16} aria-hidden="true" />
-    </IconButton>
+    <div className="article-card-actions">
+      <IconButton className={article.favorite ? 'selected' : undefined} aria-label={'收藏文章 ' + article.title}
+        aria-pressed={article.favorite} title={article.favorite ? '取消收藏' : '收藏文章'}
+        disabled={favoritePending} onClick={onFavorite}>
+        <Bookmark size={16} fill={article.favorite ? 'currentColor' : 'none'} aria-hidden="true" />
+      </IconButton>
+      <IconButton className="remove-article" aria-label={'删除文章 ' + article.title} title="删除文章" onClick={onRemove}>
+        <Trash2 size={16} aria-hidden="true" />
+      </IconButton>
+    </div>
   </li>
 }

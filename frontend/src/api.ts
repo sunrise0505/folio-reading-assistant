@@ -27,6 +27,7 @@ export type Article = {
   material: string
   paragraph: number
   completed_on: string | null
+  favorite: boolean
   difficulty: Difficulty
 }
 export type ReaderArticle = Article & {
