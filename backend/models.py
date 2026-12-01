@@ -27,6 +27,12 @@ class RemovedArticle(Base):
     article_id: Mapped[int] = mapped_column(ForeignKey("articles.id", ondelete="CASCADE"), primary_key=True)
 
 
+class FavoriteArticle(Base):
+    __tablename__ = "favorite_articles"
+
+    article_id: Mapped[int] = mapped_column(ForeignKey("articles.id", ondelete="CASCADE"), primary_key=True)
+
+
 class ArticleTranslation(Base):
     __tablename__ = "article_translations"
 

@@ -19,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from .document_import import (
     MAX_ARTICLE_LENGTH, MAX_FILE_BYTES, MAX_TEXT_FILE_BYTES, DocumentFormat, DocumentImportError, ExtractionMode, extract_document,
 )
-from .models import Activity, Article, ArticleTranslation, Base, Example, RemovedArticle, Vocabulary
+from .models import Activity, Article, ArticleTranslation, Base, Example, FavoriteArticle, RemovedArticle, Vocabulary
 from .reading import (
     DATA_DIR, EXPRESSION, WORD, difficulty, entry_details, exam_memberships, lookup, normalize, parts_of_speech,
     plain_markdown, recognize_phrases, split_paragraphs, suggest_cover_section,
@@ -44,6 +44,10 @@ class ArticleInput(Input):
 
 class ProgressInput(Input):
     paragraph: int = Field(ge=0)
+
+
+class FavoriteInput(Input):
+    favorite: bool
 
 
 class TranslationInput(Input):
@@ -143,7 +147,7 @@ def create_app(database: Path | None = None) -> FastAPI:
             .having(func.count() == func.count().filter(Vocabulary.status == "已掌握"))
         ))
 
-    def article_json(article: Article, mastered: set[str]) -> dict:
+    def article_json(article: Article, mastered: set[str], favorite: bool) -> dict:
         cover_section = suggest_cover_section(article.title, article.body[:8000]) if article.category == "我的导入" else article.category
         result = {
             "id": article.id, "title": article.title, "subtitle": article.subtitle, "category": article.category,
@@ -152,11 +156,12 @@ def create_app(database: Path | None = None) -> FastAPI:
             "source_url": reading_sources.get(article.slug),
             "material": "学习导读" if article.slug in reading_sources else "原创样文" if article.slug else "用户导入",
             "completed_on": article.completed_on, "difficulty": difficulty(article.body, mastered),
+            "favorite": favorite,
         }
         return result
 
     def article_detail(session: Session, article: Article) -> dict:
-        result = article_json(article, mastered_words(session))
+        result = article_json(article, mastered_words(session), session.get(FavoriteArticle, article.id) is not None)
         paragraphs = split_paragraphs(article.body)
         stored = session.get(ArticleTranslation, article.id)
         translated = split_paragraphs(stored.body) if stored else translations.get(article.slug, [])
@@ -194,8 +199,13 @@ def create_app(database: Path | None = None) -> FastAPI:
     @app.get("/api/articles")
     def articles(session: DB):
         mastered = mastered_words(session)
-        visible = select(Article).where(Article.id.not_in(select(RemovedArticle.article_id))).order_by(Article.id)
-        return [article_json(article, mastered) for article in session.scalars(visible)]
+        visible = (
+            select(Article, FavoriteArticle.article_id)
+            .outerjoin(FavoriteArticle)
+            .where(Article.id.not_in(select(RemovedArticle.article_id)))
+            .order_by(Article.id)
+        )
+        return [article_json(article, mastered, favorite_id is not None) for article, favorite_id in session.execute(visible)]
 
     def article_from_input(payload: ArticleInput) -> Article:
         body = plain_markdown(payload.body) if payload.format == "md" else payload.body
@@ -257,7 +267,23 @@ def create_app(database: Path | None = None) -> FastAPI:
     def remove_article(article_id: int, session: DB):
         require_article(session, article_id)
         session.execute(insert(RemovedArticle).values(article_id=article_id).on_conflict_do_nothing())
+        session.execute(delete(FavoriteArticle).where(FavoriteArticle.article_id == article_id))
         session.commit()
+
+    @app.patch("/api/articles/{article_id}/favorite")
+    def set_favorite(article_id: int, payload: FavoriteInput, session: DB):
+        if payload.favorite:
+            visible_id = select(Article.id).where(
+                Article.id == article_id, Article.id.not_in(select(RemovedArticle.article_id))
+            )
+            session.execute(insert(FavoriteArticle).from_select(["article_id"], visible_id).on_conflict_do_nothing())
+        else:
+            session.execute(delete(FavoriteArticle).where(FavoriteArticle.article_id == article_id))
+        require_article(session, article_id)
+        if session.get(RemovedArticle, article_id) is not None:
+            raise HTTPException(404, "找不到这篇文章。")
+        session.commit()
+        return {"favorite": payload.favorite}
 
     @app.patch("/api/articles/{article_id}/progress")
     def save_progress(article_id: int, payload: ProgressInput, session: DB):
