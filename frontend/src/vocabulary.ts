@@ -7,6 +7,16 @@ export type VocabularyFilters = {
   sort: 'newest' | 'due' | 'alphabetical'
 }
 
+export function groupVocabulary(words: Vocabulary[]) {
+  const groups = new Map<string, Vocabulary[]>()
+  for (const word of words) {
+    const senses = groups.get(word.lemma)
+    if (senses) senses.push(word)
+    else groups.set(word.lemma, [word])
+  }
+  return Array.from(groups, ([lemma, senses]) => ({ lemma, senses }))
+}
+
 export function filterVocabulary(words: Vocabulary[], filters: VocabularyFilters) {
   const query = filters.query.trim().toLowerCase()
   const matching = words.filter(word =>

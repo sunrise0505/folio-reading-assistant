@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent } from 'react'
-import { ArrowLeft, Check, Settings2, X } from 'lucide-react'
+import { ArrowLeft, Check, ListTree, Settings2, X } from 'lucide-react'
 import { api, errorText } from './api'
 import type { Entry, Example, ReaderArticle, Vocabulary } from './api'
+import { SentenceAnalysis } from './SentenceAnalysis'
 import { Button, DifficultyLabel, IconButton, Modal, readingMinutes } from './ui'
 
 type Selection = Omit<Example, 'title'>
@@ -10,8 +11,10 @@ type Settings = { size: number; line: number; width: number }
 type Lookup = { selection: Selection; absoluteStart: number; entry?: Entry | null; error?: string }
 type TextSpan = { start: number; end: number }
 type Highlight = TextSpan & { meanings: Set<string> }
+type SentenceTarget = { paragraph: number; sentence?: string }
 const defaultSettings: Settings = { size: 19, line: 1.78, width: 680 }
 const expressionPattern = /^[a-z]+(?:['’-][a-z]+)*(?:[^\S\r\n]+[a-z]+(?:['’-][a-z]+)*)*$/i
+const sentenceSegmenter = new Intl.Segmenter('en', { granularity: 'sentence' })
 
 function readingBoundary() {
   return window.innerHeight * 0.43
@@ -31,8 +34,7 @@ function loadSettings(): Settings {
 }
 
 function wordContext(text: string, start: number, surface: string) {
-  const segmenter = new Intl.Segmenter('en', { granularity: 'sentence' })
-  for (const { index, segment } of segmenter.segment(text)) {
+  for (const { index, segment } of sentenceSegmenter.segment(text)) {
     if (start >= index && start < index + segment.length) {
       const prefix = segment.length - segment.trimStart().length
       const sentence = segment.trim()
@@ -81,8 +83,11 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
   const [translationDraft, setTranslationDraft] = useState<string>()
   const [translationError, setTranslationError] = useState('')
   const [savingTranslation, setSavingTranslation] = useState(false)
+  const [generatingTranslation, setGeneratingTranslation] = useState(false)
+  const [generatedDraft, setGeneratedDraft] = useState<string[]>()
   const [showSettings, setShowSettings] = useState(false)
   const [navigationTarget, setNavigationTarget] = useState<number>()
+  const [analysisTarget, setAnalysisTarget] = useState<SentenceTarget>()
   const [keyboardWord, setKeyboardWord] = useState<{ paragraph: number; index: number; anchor: number }>()
   const [lookup, setLookup] = useState<Lookup>()
   const [customMeaning, setCustomMeaning] = useState('')
@@ -102,6 +107,8 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
   const settingsPanel = useRef<HTMLElement>(null)
   const settingsTrigger = useRef<HTMLButtonElement | null>(null)
   const lookupTrigger = useRef<HTMLElement | null>(null)
+  const translationRequest = useRef(0)
+  const markedSentence = useRef<SentenceTarget | undefined>(undefined)
   const highlights = useMemo(() => collectHighlights(article.id, article.title, article.paragraphs, words),
     [article.id, article.title, article.paragraphs, words])
   const phrases = useMemo(() => (article.phrases ?? []).map((matches, index) => {
@@ -161,15 +168,50 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
     keepParagraphPosition(() => setBilingual(next))
   }
 
+  function editTranslation() {
+    setTranslationError('')
+    setGeneratedDraft(undefined)
+    setTranslationDraft(article.translation?.join('\n\n') ?? '')
+  }
+
+  function closeTranslation() {
+    if (savingTranslation) return
+    translationRequest.current++
+    setGeneratingTranslation(false)
+    setGeneratedDraft(undefined)
+    setTranslationDraft(undefined)
+  }
+
+  async function generateTranslation() {
+    const request = ++translationRequest.current
+    setTranslationDraft(article.translation?.join('\n\n') ?? '')
+    setTranslationError('')
+    setGeneratedDraft(undefined)
+    setGeneratingTranslation(true)
+    try {
+      const { translation } = await api<{ translation: string[] }>(
+        '/articles/' + article.id + '/translation/preview', 'POST',
+      )
+      if (translationRequest.current !== request) return
+      setGeneratedDraft(translation)
+    } catch (failure) {
+      if (translationRequest.current === request) setTranslationError(errorText(failure))
+    } finally {
+      if (translationRequest.current === request) setGeneratingTranslation(false)
+    }
+  }
+
   async function saveTranslation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (translationDraft === undefined || savingTranslation) return
+    if (translationDraft === undefined || savingTranslation || generatingTranslation) return
     setSavingTranslation(true)
     setTranslationError('')
     try {
-      const translated = await api<ReaderArticle>('/articles/' + article.id + '/translation', 'PATCH', { body: translationDraft })
+      const body = generatedDraft ? generatedDraft.map(text => text.trim().replace(/\s+/g, ' ')).join('\n\n') : translationDraft
+      const translated = await api<ReaderArticle>('/articles/' + article.id + '/translation', 'PATCH', { body })
       keepParagraphPosition(() => onUpdate(translated))
       setTranslationDraft(undefined)
+      setGeneratedDraft(undefined)
     } catch (failure) {
       setTranslationError(errorText(failure))
     } finally {
@@ -282,7 +324,8 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
     }
   }
 
-  function readSelection() {
+  function readSelection(sentenceOnly = false) {
+    if (!sentenceOnly) markedSentence.current = undefined
     const selection = window.getSelection()
     if (!selection || selection.isCollapsed || !selection.rangeCount) return false
     const range = selection.getRangeAt(0)
@@ -291,7 +334,7 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
     if (!element || (element !== heading.current && !body.current?.contains(element)) || !element.contains(range.endContainer)) return false
     const raw = range.toString()
     const surface = raw.trim()
-    if (!surface || surface.length > 80) return false
+    if (!surface) return false
     const before = document.createRange()
     before.selectNodeContents(element)
     before.setEnd(range.startContainer, range.startOffset)
@@ -302,11 +345,19 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
     const first = matches[0]
     const last = matches.at(-1)
     if (!first || !last) return false
+    markedSentence.current = { paragraph: index, sentence: wordContext(text, first.index, first[0]).sentence }
+    if (sentenceOnly || surface.length > 80) return false
     const expression = text.slice(first.index, last.index + last[0].length)
     if (!expressionPattern.test(expression) || expression.length > 80) return false
     void selectWord(expression, first.index, index,
       document.activeElement === element && element.matches(':focus-visible') ? element : undefined)
     return true
+  }
+
+  function openSentenceAnalysis(target?: SentenceTarget) {
+    setShowSettings(false)
+    setAnalysisTarget(target ?? markedSentence.current ?? { paragraph: current.current })
+    markedSentence.current = undefined
   }
 
   function onWordClick(event: MouseEvent<HTMLElement>, token: string, start: number, index: number) {
@@ -418,6 +469,7 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
   }
 
   const difficulty = article.difficulty
+  const hasTranslation = !!article.translation?.length
   const progress = article.completed_on ? 100 : Math.round(100 * (paragraph + 1) / article.paragraphs.length)
 
   return (
@@ -425,7 +477,9 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
       <div className="reader-bar">
         <div className="reader-progress" role="progressbar" aria-label="阅读进度" aria-valuenow={progress}><span style={{ width: progress + '%' }} /></div>
         <div className="reader-tools">
-          <Button variant="text" onClick={onBack}><ArrowLeft size={16} aria-hidden="true" /> {backLabel}</Button>
+          <Button variant="text" className="reader-back" aria-label={backLabel} onClick={onBack}>
+            <ArrowLeft size={16} aria-hidden="true" /><span>{backLabel}</span>
+          </Button>
           <div className="reader-tools-right">
             <Button variant="text" className="paragraph-count" aria-label={`段落导航，当前第 ${paragraph + 1} 段，共 ${article.paragraphs.length} 段`}
               onClick={() => {
@@ -442,6 +496,10 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
               <option value="english">纯英文</option>
               <option value="bilingual">中英双语</option>
             </select>
+            <Button variant="text" className="syntax-trigger" aria-label="长难句解析" title="长难句解析"
+              onPointerDown={() => readSelection(true)} onClick={() => openSentenceAnalysis()}>
+              <ListTree size={18} aria-hidden="true" /><span>长难句解析</span><span className="syntax-trigger-short">析句</span>
+            </Button>
             <IconButton className={showSettings ? 'selected' : ''} aria-label="阅读设置" title="阅读设置" aria-expanded={showSettings} aria-controls={showSettings ? 'reader-settings' : undefined} onClick={event => toggleSettings(event.currentTarget)}><Settings2 size={19} /></IconButton>
           </div>
           {showSettings && (
@@ -465,7 +523,7 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
         <div className="reading-heading">
           <div className="article-category">{article.category}</div>
           <h1 lang="en" ref={heading} data-title tabIndex={0} aria-describedby="reading-keys"
-            onPointerUp={readSelection} onKeyDown={event => onParagraphKeyDown(event, -1)}>{renderWords(article.title, -1)}</h1>
+            onPointerUp={() => readSelection()} onKeyDown={event => onParagraphKeyDown(event, -1)}>{renderWords(article.title, -1)}</h1>
           {bilingual && article.subtitle && <p className="reading-subtitle" lang="zh-CN">{article.subtitle}</p>}
           <div className="reading-meta">
             {article.author && <span>{article.source === '项目原创样文' && article.author === '页间示例编辑部' ? '拾页示例编辑部' : article.author}</span>}
@@ -487,15 +545,14 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
             {difficulty.personal_ratio < difficulty.rare_ratio && <p>个人难度 · {difficulty.personal_exam}（未掌握低频词占 {difficulty.personal_ratio}%）</p>}
           </details>
         </div>
-        <p className="reading-hint" id="reading-keys">下划线标出固定搭配首次出现的位置。点击或划选查释义。键盘用左右键选词，按住 Shift 扩选，再按 Enter。</p>
+        <p className="reading-hint" id="reading-keys">下划线标出固定搭配首次出现的位置。点击或划选查释义。选中英文句子后，可点工具栏的「长难句解析」。键盘用左右键选词，按住 Shift 扩选，再按 Enter。</p>
         {bilingual && <div className="translation-tools">
-          {!article.translation?.length && <p>这篇文章还没有中文译文。</p>}
-          <Button variant="text" onClick={() => {
-            setTranslationError('')
-            setTranslationDraft(article.translation?.join('\n\n') ?? '')
-          }}>{article.translation?.length ? '编辑中文译文' : '添加中文译文'}</Button>
+          {!hasTranslation && <p>这篇文章还没有中文译文。</p>}
+          {(!hasTranslation || article.material === '用户导入') &&
+            <Button variant="text" onClick={() => void generateTranslation()}>{hasTranslation ? '重新生成译文' : '生成中文译文'}</Button>}
+          <Button variant="text" onClick={editTranslation}>{hasTranslation ? '编辑中文译文' : '手动添加译文'}</Button>
         </div>}
-        <div className="reading-body" ref={body} lang="en" style={{ fontSize: settings.size, lineHeight: settings.line }} onPointerUp={readSelection}>
+        <div className="reading-body" ref={body} lang="en" style={{ fontSize: settings.size, lineHeight: settings.line }} onPointerUp={() => readSelection()}>
           {article.paragraphs.map((text, index) => <div key={index} className="reading-block">
             <p data-paragraph={index} tabIndex={0} aria-describedby={index === 0 ? 'reading-keys' : undefined}
               onKeyDown={event => onParagraphKeyDown(event, index)}>{renderWords(text, index)}</p>
@@ -520,6 +577,8 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
           {suggestedPhrase && <Button variant="text" className="lookup-phrase-link" onClick={() => {
             void selectWord(suggestedPhrase.surface, suggestedPhrase.start, lookup.selection.paragraph, lookupTrigger.current ?? undefined)
           }}>查短语 <span lang="en">{suggestedPhrase.surface}</span></Button>}
+          {lookup.selection.paragraph >= 0 && <Button variant="text" className="lookup-syntax-link"
+            onClick={() => openSentenceAnalysis(lookup.selection)}>解析原句</Button>}
           {lookup.error ? <p className="form-error" role="alert">{lookup.error}</p> : lookup.entry === undefined ? <p role="status">正在查词…</p> : (
             <>
               {lookup.entry ? <>
@@ -567,6 +626,10 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
           )}
         </section>
       )}
+      {analysisTarget && <SentenceAnalysis paragraph={analysisTarget.paragraph} initialSentence={analysisTarget.sentence}
+        sentences={Array.from(sentenceSegmenter.segment(textAt(analysisTarget.paragraph)), ({ segment }) => segment.trim())
+          .filter(sentence => tokensIn(sentence).length >= 2)}
+        close={() => setAnalysisTarget(undefined)} />}
       {navigationTarget !== undefined && <Modal title="段落导航" close={() => setNavigationTarget(undefined)}>
         <form className="form-stack" onSubmit={event => {
           event.preventDefault()
@@ -593,15 +656,30 @@ export function Reader({ article, words, anchor, onBack, backLabel, onUpdate, on
           <div className="modal-actions"><Button variant="primary" type="submit">跳转并继续阅读</Button></div>
         </form>
       </Modal>}
-      {translationDraft !== undefined && <Modal title="中文译文" close={() => { if (!savingTranslation) setTranslationDraft(undefined) }}>
+      {translationDraft !== undefined && <Modal title="中文译文" close={closeTranslation}>
         <form className="form-stack" onSubmit={saveTranslation}>
-          <p className="muted">原文共 {article.paragraphs.length} 段。请按顺序粘贴译文，段落之间留一空行。保存空白可清除自填译文。</p>
-          <label className="field">中文译文<textarea rows={9} readOnly={savingTranslation} maxLength={100_000} value={translationDraft}
-            onChange={event => setTranslationDraft(event.target.value)} /></label>
+          {generatedDraft ? <p role="status" className="muted">已生成 {generatedDraft.length} 段译文。可以逐段对照原文编辑，确认后保存。</p> :
+            <p className="muted">原文共 {article.paragraphs.length} 段。译文请按原文顺序排列，段落之间留一空行。{hasTranslation ? '保存空白可清除自填译文。' : ''}</p>}
+          {generatingTranslation && <p role="status">正在本机生成译文，长文章可能需要稍等…</p>}
+          {generatedDraft ? <div className="translation-review">
+            {generatedDraft.map((text, index) => <section className="translation-pair" key={index}>
+              <blockquote lang="en">{article.paragraphs[index]}</blockquote>
+              <label className="field">第 {index + 1} 段译文
+                <textarea rows={Math.min(9, Math.max(3, Math.ceil(text.length / 25)))} readOnly={savingTranslation}
+                  value={text} lang="zh-CN" onChange={event => {
+                    const next = event.target.value
+                    setGeneratedDraft(current => current?.map((part, i) => i === index ? next : part))
+                  }} />
+              </label>
+            </section>)}
+          </div> : <label className="field">中文译文<textarea rows={9} readOnly={savingTranslation || generatingTranslation} maxLength={100_000} value={translationDraft}
+            onChange={event => setTranslationDraft(event.target.value)} /></label>}
           {translationError && <p role="alert" className="form-error">{translationError}</p>}
           <div className="modal-actions">
-            <Button disabled={savingTranslation} onClick={() => setTranslationDraft(undefined)}>取消</Button>
-            <Button variant="primary" disabled={savingTranslation} type="submit">{savingTranslation ? '保存中…' : '保存译文'}</Button>
+            <Button disabled={savingTranslation} onClick={closeTranslation}>取消</Button>
+            <Button variant="primary" disabled={savingTranslation || generatingTranslation ||
+              (generatedDraft ? generatedDraft.some(text => !text.trim()) : !hasTranslation && !translationDraft.trim())}
+              type="submit">{savingTranslation ? '保存中…' : '保存译文'}</Button>
           </div>
         </form>
       </Modal>}

@@ -17,15 +17,21 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from .document_import import (
-    MAX_ARTICLE_LENGTH, MAX_FILE_BYTES, MAX_TEXT_FILE_BYTES, DocumentFormat, DocumentImportError, ExtractionMode, extract_document,
+    MAX_ARTICLE_LENGTH, UPLOAD_LIMITS_KB, DocumentFormat, DocumentImportError, extract_document,
 )
 from .models import Activity, Article, ArticleTranslation, Base, Example, FavoriteArticle, RemovedArticle, Vocabulary
+from .offline_translation import TranslationBusy, TranslationFailed, TranslationUnavailable, simplify_chinese, translate_paragraphs
 from .reading import (
     DATA_DIR, EXPRESSION, WORD, difficulty, entry_details, exam_memberships, lookup, normalize, parts_of_speech,
     plain_markdown, recognize_phrases, split_paragraphs, suggest_cover_section,
 )
+from .sentence_analysis import MAX_SENTENCE_LENGTH, SentenceAnalysisUnavailable, explain_sentence
 
 ROOT = Path(__file__).resolve().parents[1]
+RETIRED_GUIDE_SLUGS = (
+    "cd-pocket-parks", "cd-digital-reading", "guardian-trees-heat", "guardian-urban-forest",
+    "economist-art-data", "times-peter-blake", "times-trendline",
+)
 Text = Annotated[str, StringConstraints(strip_whitespace=True)]
 Status = Literal["学习中", "已掌握"]
 
@@ -54,6 +60,10 @@ class TranslationInput(Input):
     body: Text = Field(max_length=MAX_ARTICLE_LENGTH)
 
 
+class SentenceAnalysisInput(Input):
+    sentence: Text = Field(min_length=1, max_length=MAX_SENTENCE_LENGTH)
+
+
 class SaveWord(Input):
     article_id: int
     paragraph: int = Field(ge=-1)
@@ -68,12 +78,19 @@ class EditWord(Input):
     status: Status
 
 
+class ReviewCardVersion(Input):
+    id: int
+    due: date
+    streak: int = Field(ge=0)
+
+
 class ReviewInput(Input):
     remembered: bool | None = None
     rating: Literal["known", "fuzzy", "forgot"] | None = None
     answer: Text = Field(default="", max_length=180)
     due: date
     streak: int = Field(ge=0)
+    related: list[ReviewCardVersion] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def require_rating(self):
@@ -102,6 +119,17 @@ def create_app(database: Path | None = None) -> FastAPI:
             for article in materials:
                 fields = {key: value for key, value in article.items() if key != "source_url"}
                 session.execute(insert(Article).values(**fields).on_conflict_do_nothing(index_elements=["slug"]))
+            retired = Article.slug.in_(RETIRED_GUIDE_SLUGS)
+            # Keep articles that carry study records so saved examples still link back to their source.
+            session.execute(delete(Article).where(
+                retired, Article.paragraph == 0, Article.completed_on.is_(None),
+                Article.id.not_in(select(Example.article_id)),
+                Article.id.not_in(select(FavoriteArticle.article_id)),
+                Article.id.not_in(select(ArticleTranslation.article_id)),
+            ))
+            session.execute(insert(RemovedArticle).from_select(
+                ["article_id"], select(Article.id).where(retired),
+            ).on_conflict_do_nothing(index_elements=["article_id"]))
             session.commit()
         yield
         engine.dispose()
@@ -154,7 +182,10 @@ def create_app(database: Path | None = None) -> FastAPI:
             "author": article.author, "source": article.source, "paragraph": article.paragraph,
             "cover_section": cover_section,
             "source_url": reading_sources.get(article.slug),
-            "material": "学习导读" if article.slug in reading_sources else "原创样文" if article.slug else "用户导入",
+            "material": (
+                "学习导读" if article.slug in reading_sources or article.slug in RETIRED_GUIDE_SLUGS
+                else "原创样文" if article.slug else "用户导入"
+            ),
             "completed_on": article.completed_on, "difficulty": difficulty(article.body, mastered),
             "favorite": favorite,
         }
@@ -169,7 +200,7 @@ def create_app(database: Path | None = None) -> FastAPI:
         return {
             **result,
             "paragraphs": paragraphs,
-            "translation": translated if len(translated) == len(paragraphs) else [],
+            "translation": [simplify_chinese(part) for part in translated] if len(translated) == len(paragraphs) else [],
             "phrases": [recognize_phrases(text, seen_phrases) for text in [article.title, *paragraphs]],
         }
 
@@ -228,23 +259,40 @@ def create_app(database: Path | None = None) -> FastAPI:
         return [{"id": article.id} for article in articles]
 
     @app.post("/api/articles/extract")
-    async def extract_article(request: Request, format: DocumentFormat, mode: ExtractionMode = "auto"):
-        is_text = format in {"txt", "md"}
-        size_limit = MAX_TEXT_FILE_BYTES if is_text else MAX_FILE_BYTES
+    async def extract_article(request: Request, format: DocumentFormat):
+        limit_kb = UPLOAD_LIMITS_KB[format]
+        size_limit = limit_kb * 1_000
         data = bytearray()
         async for chunk in request.stream():
             if len(data) + len(chunk) > size_limit:
-                message = "请选择 400 KB 以内的 TXT 或 Markdown 文件。" if is_text else "请选择 10 MB 以内的 DOCX 或 PDF 文件。"
-                raise HTTPException(413, message)
+                limit = f"{limit_kb // 1_000} MB" if limit_kb >= 1_000 else f"{limit_kb} KB"
+                raise HTTPException(413, f"文件超过 {limit}，请拆分后上传。")
             data.extend(chunk)
         try:
-            return await run_in_threadpool(extract_document, data, format, mode)
+            return await run_in_threadpool(extract_document, data, format)
         except DocumentImportError as error:
             raise HTTPException(422, str(error)) from error
 
     @app.get("/api/articles/{article_id}")
     def get_article(article_id: int, session: DB):
         return article_detail(session, require_article(session, article_id))
+
+    @app.post("/api/articles/{article_id}/translation/preview")
+    def preview_translation(article_id: int, session: DB):
+        article = require_article(session, article_id)
+        paragraphs = split_paragraphs(article.body)
+        session.close()
+        try:
+            translation = translate_paragraphs(paragraphs)
+        except TranslationUnavailable as error:
+            raise HTTPException(503, str(error)) from error
+        except TranslationBusy as error:
+            raise HTTPException(409, str(error)) from error
+        except TranslationFailed as error:
+            raise HTTPException(502, str(error)) from error
+        if len("\n\n".join(translation)) > MAX_ARTICLE_LENGTH:
+            raise HTTPException(422, "译文超过 10 万字符，请将原文拆分后再生成。")
+        return {"translation": translation}
 
     @app.patch("/api/articles/{article_id}/translation")
     def edit_translation(article_id: int, payload: TranslationInput, session: DB):
@@ -313,6 +361,17 @@ def create_app(database: Path | None = None) -> FastAPI:
     def vocabulary(session: DB):
         return [word_json(session, word) for word in session.scalars(select(Vocabulary).order_by(Vocabulary.id.desc()))]
 
+    @app.post("/api/sentence-analysis")
+    def sentence_analysis(payload: SentenceAnalysisInput):
+        if len(WORD.findall(payload.sentence)) < 2:
+            raise HTTPException(422, "请选择由两个或更多英文单词组成的句子。")
+        try:
+            return explain_sentence(payload.sentence)
+        except SentenceAnalysisUnavailable as error:
+            raise HTTPException(503, str(error)) from error
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+
     @app.post("/api/vocabulary", status_code=201)
     def save_word(payload: SaveWord, session: DB):
         article = require_article(session, payload.article_id)
@@ -376,29 +435,41 @@ def create_app(database: Path | None = None) -> FastAPI:
             correct = normalize(payload.answer) == normalize(expected)
             rating = payload.rating if correct else "forgot"
 
+        cards = [ReviewCardVersion(id=word_id, due=payload.due, streak=payload.streak), *payload.related]
+        if len({card.id for card in cards}) != len(cards):
+            raise HTTPException(422, "同一个义项只能提交一次。")
         intervals = (1, 2, 4, 7, 14, 30)
-        if rating == "known":
-            streak = payload.streak + 1
-            interval = intervals[min(streak, len(intervals) - 1)]
-        elif rating == "fuzzy":
-            streak = max(0, payload.streak - 1)
-            interval = 2 if streak >= 2 else 1
-        else:
-            streak, interval = 0, 1
-        changed = session.execute(
-            update(Vocabulary).where(
-                Vocabulary.id == word.id, Vocabulary.due == payload.due.isoformat(),
-                Vocabulary.streak == payload.streak, Vocabulary.due <= today.isoformat()
-            ).values(
-                streak=streak, due=(today + timedelta(days=interval)).isoformat(),
-                status="已掌握" if streak >= 3 else "学习中",
+        next_intervals = []
+        # Update the due senses together, keeping each sense's previous review streak.
+        for card in cards:
+            if rating == "known":
+                streak = card.streak + 1
+                interval = intervals[min(streak, len(intervals) - 1)]
+            elif rating == "fuzzy":
+                streak = max(0, card.streak - 1)
+                interval = 2 if streak >= 2 else 1
+            else:
+                streak, interval = 0, 1
+            changed = session.execute(
+                update(Vocabulary).where(
+                    Vocabulary.id == card.id, Vocabulary.lemma == word.lemma,
+                    Vocabulary.due == card.due.isoformat(), Vocabulary.streak == card.streak,
+                    Vocabulary.due <= today.isoformat(),
+                ).values(
+                    streak=streak, due=(today + timedelta(days=interval)).isoformat(),
+                    status="已掌握" if streak >= 3 else "学习中",
+                )
             )
-        )
-        if not changed.rowcount:
-            raise HTTPException(409, "这张卡片已更新，请刷新复习列表。")
+            if not changed.rowcount:
+                raise HTTPException(409, "这张卡片已更新，请刷新复习列表。")
+            next_intervals.append(interval)
+
         record(session, today.isoformat(), "reviews")
         session.commit()
-        return {**word_json(session, word), "correct": correct, "interval_days": interval}
+        return {
+            **word_json(session, word), "correct": correct, "interval_days": next_intervals[0],
+            "next_due": (today + timedelta(days=min(next_intervals))).isoformat(),
+        }
 
     @app.get("/api/activity")
     def activity(session: DB):

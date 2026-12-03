@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 from io import BytesIO
+from sqlite3 import connect
 from subprocess import CompletedProcess
 
 import pytest
@@ -174,6 +175,40 @@ def test_title_lookup_and_answer_aware_scheduling(client):
         assert client.post(f"/api/review/{word['id']}", json=submission).status_code == 409
 
 
+def test_review_schedules_same_word_senses_atomically_and_counts_one_review(client):
+    sentence = "The central bank held rates steady."
+    article = client.post("/api/articles", json={"title": "Meeting", "body": sentence}).json()
+    first, second = [
+        client.post("/api/vocabulary", json=save_payload(article, meaning=meaning)).json()
+        for meaning in ("维持", "握住")
+    ]
+    future = client.post("/api/vocabulary", json=save_payload(article, meaning="容纳")).json()
+    assert client.post(f"/api/review/{future['id']}", json={
+        "remembered": True, "due": future["due"], "streak": future["streak"],
+    }).status_code == 200
+
+    review = f"/api/review/{first['id']}"
+    payload = {
+        "rating": "known", "answer": "hold", "due": first["due"], "streak": first["streak"],
+        "related": [{"id": second["id"], "due": second["due"], "streak": second["streak"]}],
+    }
+    stale = {**payload, "related": [{**payload["related"][0], "streak": 4}]}
+    assert client.post(review, json=stale).status_code == 409
+    assert {sense["id"] for sense in client.get("/api/review").json()} == {first["id"], second["id"]}
+    assert client.get("/api/activity").json()["reviews"] == 1
+
+    response = client.post(review, json=payload)
+    assert response.status_code == 200
+    assert response.json()["correct"] is False
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    assert response.json()["next_due"] == tomorrow
+    saved = {sense["id"]: sense for sense in client.get("/api/vocabulary").json()}
+    assert saved[first["id"]]["due"] == saved[second["id"]]["due"] == tomorrow
+    assert saved[future["id"]]["due"] == (date.today() + timedelta(days=2)).isoformat()
+    assert client.get("/api/review").json() == []
+    assert client.get("/api/activity").json()["reviews"] == 2
+
+
 def test_recognized_phrases_can_be_looked_up_saved_and_spelled(client):
     title = "📰 As a result of new funding"
     sentence = "They carried out a study on interest rates."
@@ -236,15 +271,42 @@ def test_article_translations_follow_paragraphs_and_persist(tmp_path):
         assert client.patch(path + "/translation", json={"body": ""}).json()["translation"] == []
 
 
-def test_editorial_materials_have_sources_and_cover_all_levels(client):
+def test_library_seeds_only_three_original_samples(client):
     articles = client.get("/api/articles").json()
-    guides = [article for article in articles if article["material"] == "学习导读"]
-    assert {article["source"] for article in guides} == {"China Daily", "The Economist", "The Times", "The Guardian"}
-    assert all(article["source_url"].startswith("https://") for article in guides)
-    assert {article["difficulty"]["exam"] for article in articles} == {"四级", "六级", "雅思", "GRE"}
+    assert [article["title"] for article in articles] == [
+        "The quiet value of urban shade",
+        "What it means to hold rates steady",
+        "A library is more than its books",
+    ]
+    assert {article["material"] for article in articles} == {"原创样文"}
     assert {(article["difficulty"]["exam"], article["difficulty"]["stars"]) for article in articles} == {
-        ("四级", 1), ("四级", 2), ("六级", 3), ("雅思", 4), ("GRE", 5),
+        ("四级", 1), ("六级", 3),
     }
+
+
+def test_upgrade_removes_retired_guides_and_preserves_saved_examples(tmp_path):
+    database = tmp_path / "existing.sqlite3"
+    with TestClient(create_app(database)) as client:
+        retained, discarded, imported = [
+            client.post("/api/articles", json={"title": title, "body": "The central bank held rates steady."}).json()
+            for title in ("Guide with a saved word", "Unused guide", "Personal article")
+        ]
+        response = client.post("/api/vocabulary", json=save_payload(retained))
+        assert response.status_code == 201
+
+    with connect(database) as connection:
+        connection.executemany("UPDATE articles SET slug = ? WHERE id = ?", [
+            ("cd-pocket-parks", retained["id"]),
+            ("cd-digital-reading", discarded["id"]),
+        ])
+
+    with TestClient(create_app(database)) as client:
+        ids = {article["id"] for article in client.get("/api/articles").json()}
+        assert imported["id"] in ids
+        assert retained["id"] not in ids and discarded["id"] not in ids
+        assert client.get(f"/api/articles/{discarded['id']}").status_code == 404
+        assert client.get(f"/api/articles/{retained['id']}").status_code == 200
+        assert client.get("/api/vocabulary").json()[0]["examples"][0]["article_id"] == retained["id"]
 
 
 def test_review_part_of_speech_follows_the_saved_meaning(client):
@@ -264,6 +326,24 @@ def test_review_part_of_speech_follows_the_saved_meaning(client):
         assert response.status_code == 201
     queue = client.get("/api/review").json()
     assert {word["meaning"]: word["parts_of_speech"] for word in queue} == dict(selections)
+
+
+def test_review_recovers_pos_for_legacy_partial_dictionary_glosses(client):
+    sentence = "The election drew attention."
+    article = client.post("/api/articles", json={"title": "Results", "body": sentence}).json()
+    meanings = {
+        "选举, 当选": ["名词"],
+        "选举、当选": ["名词"],
+        "选举, 当选, 选择权": ["名词"],
+        "选举, 自填备注": [],
+    }
+    for meaning in meanings:
+        saved = client.post("/api/vocabulary", json={
+            "article_id": article["id"], "paragraph": 0, "surface": "election",
+            "sentence": sentence, "start": sentence.index("election"), "meaning": meaning,
+        })
+        assert saved.status_code == 201
+    assert {word["meaning"]: word["parts_of_speech"] for word in client.get("/api/review").json()} == meanings
 
 
 def test_docx_preview_preserves_order_and_only_saves_after_confirmation(client):
@@ -314,6 +394,22 @@ def test_pdf_preview_extracts_text_and_reports_missing_text(client):
     result = client.post("/api/articles/extract?format=pdf", content=content.getvalue())
     assert result.status_code == 200
     assert result.json() == {"body": "This PDF has selectable text.", "articles": []}
+
+
+def test_pdf_upload_accepts_more_than_10_mb_while_docx_keeps_its_limit(client):
+    writer = PdfWriter()
+    set_pdf_page_text(writer.add_blank_page(width=300, height=400), "A large PDF still has readable text.")
+    writer.add_attachment("large-asset.bin", b"\x00" * 11_000_000)
+    with BytesIO() as content:
+        writer.write(content)
+        large_pdf = content.getvalue()
+
+    preview = client.post("/api/articles/extract?format=pdf", content=large_pdf)
+    assert preview.status_code == 200
+    assert preview.json()["body"] == "A large PDF still has readable text."
+    docx = client.post("/api/articles/extract?format=docx", content=large_pdf)
+    assert docx.status_code == 413
+    assert "10 MB" in docx.json()["detail"]
 
 
 def test_pdf_preview_splits_on_bookmarked_pages_and_keeps_full_preview(client):
@@ -446,82 +542,9 @@ def test_removed_article_stays_out_of_library_but_keeps_learning_records(tmp_pat
         assert restarted.get("/api/activity").json()["articles"] == 1
 
 
-EXAM_PASSAGE = (
-    "A public library gives people a quiet place to read and learn. "
-    "Students can find books and share ideas with other readers. "
-    "Local workers often visit after a busy day because the building offers "
-    "comfortable desks and useful information. Even when books are available "
-    "online, these shared spaces remain an important part of community life."
-)
-
-
-@pytest.mark.parametrize('first,second,heading', [
-    ('Passage One', 'Passage Two', 'Part III Reading Comprehension'),
-    ('Text 1', 'Text 2', 'Reading comprehension'),
-    ('READING PASSAGE 1', 'READING PASSAGE 2', 'IELTS Academic Reading'),
-    ('A', 'B', '阅读理解'),
-])
-def test_exam_preview_splits_passages_without_questions_and_waits_for_confirmation(client, first, second, heading):
-    before = client.get('/api/articles').json()
-    paper = '\n\n'.join([
-        heading, first, 'The value of libraries', EXAM_PASSAGE,
-        '21. What does the author suggest?', 'A) Buy more books. B) Close local libraries.',
-        second, EXAM_PASSAGE.replace('library', 'school'),
-        '26. What is the purpose of the passage?', 'A. To explain a change.',
-        'Answer key', '21 A 26 B',
-    ])
-    response = client.post('/api/articles/extract?format=txt', content=paper.encode())
-    assert response.status_code == 200
-    preview = response.json()
-    assert preview['extraction_kind'] == 'exam'
-    assert preview['body'] == paper
-    assert len(preview['articles']) == 2
-    assert preview['articles'][0] == {'title': 'The value of libraries', 'body': EXAM_PASSAGE}
-    assert preview['articles'][1]['body'] == EXAM_PASSAGE.replace('library', 'school')
-    assert preview['warnings']
-    assert client.get('/api/articles').json() == before
-    saved = client.post('/api/articles/batch', json=preview['articles'])
-    assert saved.status_code == 201
-    assert len(saved.json()) == 2
-
-
-def test_exam_preview_keeps_wrapped_first_sentence_and_continues_across_pages(client):
-    writer = PdfWriter()
-    for lines in [
-        ['English Practice Exam', 'Reading Comprehension', 'Passage One',
-         'A public library gives people a quiet', 'place to read and learn.', '',
-         'Students can find books and share ideas with other readers.', 'Page 1'],
-        ['English Practice Exam',
-         'Local workers often visit after a busy day because the building offers',
-         'comfortable desks and useful information. Even when books are available',
-         'online, these shared spaces remain an important part of community life.',
-         '21. What is the main idea?', 'A) Libraries are useful.', 'Page 2'],
-    ]:
-        page = writer.add_blank_page(width=600, height=800)
-        set_pdf_page_text(page, '')
-        stream = DecodedStreamObject()
-        commands = ['BT /F1 11 Tf 15 TL 30 760 Td']
-        commands.extend('(' + line.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)') + ') Tj T*' for line in lines)
-        commands.append('ET')
-        stream.set_data('\n'.join(commands).encode())
-        page.replace_contents(stream)
-    with BytesIO() as content:
-        writer.write(content)
-        response = client.post('/api/articles/extract?format=pdf', content=content.getvalue())
-    assert response.status_code == 200
-    preview = response.json()
-    assert len(preview['articles']) == 1
-    body = preview['articles'][0]['body']
-    assert 'A public library gives people a quiet place to read and learn.' in body
-    assert 'community life.' in body
-    assert 'English Practice Exam' not in body
-    assert 'Page 1' not in body and 'Page 2' not in body
-    assert 'What is the main idea' not in body
-
-
-def test_scanned_exam_with_small_text_watermark_still_uses_ocr(client, monkeypatch):
+def test_scanned_pdf_with_small_text_watermark_still_uses_ocr(client, monkeypatch):
     def recognize(command, **options):
-        text = 'Reading Comprehension\nPassage One\n\n' + EXAM_PASSAGE + '\n21. What is the main idea?\nA) Books.'
+        text = 'The scan has no text layer.\n\nIts English text was recognized from the image.'
         return CompletedProcess(command, 0, text.encode(), b'')
 
     monkeypatch.setattr('backend.pdf_ocr.shutil.which', lambda _: '/example/tesseract')
@@ -532,47 +555,11 @@ def test_scanned_exam_with_small_text_watermark_still_uses_ocr(client, monkeypat
     # A scan may still have a small selectable watermark or page header.
     page = writer.pages[0]
     stamp = PdfWriter()
-    set_pdf_page_text(stamp.add_blank_page(width=350, height=470), 'Practice Exam')
+    set_pdf_page_text(stamp.add_blank_page(width=350, height=470), 'Scanned article')
     page.merge_page(stamp.pages[0])
     with BytesIO() as content:
         writer.write(content)
         response = client.post('/api/articles/extract?format=pdf', content=content.getvalue())
     assert response.status_code == 200
     assert response.json()['ocr_pages'] == [1]
-    assert response.json()['articles'][0]['body'] == EXAM_PASSAGE
-
-
-def test_unrecognized_exam_returns_original_with_warning_and_normal_import_is_unchanged(client):
-    original = 'Text 1\n\n' + EXAM_PASSAGE
-    normal = client.post('/api/articles/extract?format=txt', content=original.encode()).json()
-    assert 'extraction_kind' not in normal
-    forced = client.post('/api/articles/extract?format=txt&mode=exam', content=EXAM_PASSAGE.encode()).json()
-    assert forced['body'] == EXAM_PASSAGE
-    assert forced['articles'] == []
-    assert forced['extraction_kind'] == 'exam'
-    assert '暂未可靠识别' in forced['warnings'][0]
-
-
-def test_ielts_paragraph_labels_stay_together_and_answer_explanations_are_excluded(client):
-    paper = '\n\n'.join([
-        'IELTS Academic Reading', 'Reading Passage 1', 'A', EXAM_PASSAGE,
-        'B', EXAM_PASSAGE, 'Questions 1-5', '1. Choose the best heading.',
-        'Answer key', 'Reading Passage 1', EXAM_PASSAGE,
-    ])
-    preview = client.post('/api/articles/extract?format=txt', content=paper.encode()).json()
-    assert len(preview['articles']) == 1
-    assert preview['articles'][0]['title'] == '阅读文章 1'
-    assert preview['articles'][0]['body'].count(EXAM_PASSAGE) == 2
-    assert 'Choose the best heading' not in preview['articles'][0]['body']
-
-
-def test_cet_question_ranges_and_numbered_ocr_questions(client):
-    paper = '\n\n'.join([
-        'Passage One', 'Questions 46 to 50 are based on the following passage.',
-        EXAM_PASSAGE, '46 What is the main idea?', 'A) Books.',
-        'Questions 51-55 are based on the following passage.', EXAM_PASSAGE,
-        '51. Which statement is true?', 'A) More books.',
-    ])
-    preview = client.post('/api/articles/extract?format=txt', content=paper.encode()).json()
-    assert len(preview['articles']) == 2
-    assert all(article['body'] == EXAM_PASSAGE for article in preview['articles'])
+    assert response.json()['body'] == 'The scan has no text layer.\n\nIts English text was recognized from the image.'

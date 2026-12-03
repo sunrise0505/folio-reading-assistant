@@ -204,11 +204,19 @@ def parts_of_speech(lemma: str, meaning: str) -> tuple[str, ...]:
     entry = lookup(lemma)
     if entry is None:
         return ()
-    senses = chinese_senses(entry)
-    matches = [sense for sense in senses if meaning == sense["meaning"]]
+    labeled_senses = [
+        (POS_LABELS[sense["pos"]], sense["meaning"])
+        for sense in chinese_senses(entry) if sense["pos"] in POS_LABELS
+    ]
+    matches = [label for label, definition in labeled_senses if meaning == definition]
     if not matches:
-        matches = [sense for sense in senses if meaning in re.split(r"\s*[,，、]\s*", sense["meaning"])]
-    return tuple(dict.fromkeys(POS_LABELS[sense["pos"]] for sense in matches if sense["pos"] in POS_LABELS))
+        # Older saved meanings may contain only some of a dictionary sense's comma-separated glosses.
+        glosses = set(re.split(r"\s*[,，、]\s*", meaning.strip()))
+        matches = [
+            label for label, definition in labeled_senses
+            if glosses.issubset(re.split(r"\s*[,，、]\s*", definition))
+        ]
+    return tuple(dict.fromkeys(matches))
 
 
 def split_paragraphs(body: str) -> list[str]:

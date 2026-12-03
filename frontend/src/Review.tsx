@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpRight, Check, Settings2 } from 'lucide-react'
 import { api, errorText } from './api'
 import type { ReviewRating, ReviewResult, Vocabulary } from './api'
 import { ArticleCover } from './ArticleCover'
 import { Button, Empty, Modal, PageHeading } from './ui'
+import { groupVocabulary } from './vocabulary'
 
 const defaultGroupSize = 10
 const groupSizeKey = 'folio-review-group-size'
@@ -18,34 +19,48 @@ function loadGroupSize() {
   return Number.isInteger(size) && size >= 1 && size <= 50 ? size : defaultGroupSize
 }
 
+type ReviewWord = { lemma: string; senses: Vocabulary[]; dueSenses: Vocabulary[] }
+
 type Recall = {
   round: number
-  remaining: Vocabulary[]
-  retry: Vocabulary[]
+  remaining: ReviewWord[]
+  retry: ReviewWord[]
   rating?: ReviewRating
 }
 
 type Group = {
-  words: Vocabulary[]
+  words: ReviewWord[]
   recall: Recall
   spelling: ReviewResult[]
 }
 
 type ReviewMode = 'classic' | 'flashcards'
-type FlashEntry = { word: Vocabulary; needsRetry: boolean }
+type FlashEntry = { word: ReviewWord; needsRetry: boolean }
 type FlashGroup = {
   total: number
   remaining: FlashEntry[]
   retry: FlashEntry[]
-  selected?: number
+  selected?: string
   rating?: ReviewRating
 }
 
-function ReviewMeaning({ word }: { word: Vocabulary }) {
-  return <p className="review-meaning">
-    <span className="review-pos">{word.parts_of_speech?.join(' / ') || '词性未标注'}</span>
-    {word.meaning}
-  </p>
+function ReviewMeanings({ word }: { word: ReviewWord }) {
+  return <ul className="review-meanings">
+    {word.senses.map(sense => <li className="review-meaning" key={sense.id}>
+      {!!sense.parts_of_speech?.length && <span className="review-pos">{sense.parts_of_speech.join(' / ')}</span>}
+      {sense.meaning}
+    </li>)}
+  </ul>
+}
+
+function submitReview(word: ReviewWord, result: { remembered: boolean } | { rating: ReviewRating; answer: string }) {
+  const [reference, ...others] = word.dueSenses
+  return api<ReviewResult>('/review/' + reference.id, 'POST', {
+    ...result,
+    due: reference.due,
+    streak: reference.streak,
+    related: others.map(({ id, due, streak }) => ({ id, due, streak })),
+  })
 }
 
 type RecallActions = {
@@ -55,7 +70,7 @@ type RecallActions = {
 }
 
 function RecallControls({ word, rating, busy, className, onRate, onResolve }: RecallActions & {
-  word: Vocabulary
+  word: ReviewWord
   busy?: boolean
   className: string
 }) {
@@ -63,7 +78,7 @@ function RecallControls({ word, rating, busy, className, onRate, onResolve }: Re
 
   useEffect(() => {
     if (rating) definition.current?.focus()
-  }, [word.id, rating])
+  }, [word.lemma, rating])
 
   if (!rating) return <div className={className} role="group" aria-label="复习自评">
     {ratings.map(({ value, label }) => <Button key={value} className="review-choice" data-rating={value}
@@ -73,7 +88,7 @@ function RecallControls({ word, rating, busy, className, onRate, onResolve }: Re
   const known = rating === 'known'
   return <>
     <div className="recall-meaning" data-rating={rating} ref={definition} tabIndex={-1}>
-      <p className="review-label">释义</p><ReviewMeaning word={word} />
+      <p className="review-label">释义</p><ReviewMeanings word={word} />
     </div>
     <div className={className} role="group" aria-label="释义确认">
       <Button variant="primary" disabled={busy} onClick={() => onResolve(known)}>继续</Button>
@@ -83,12 +98,12 @@ function RecallControls({ word, rating, busy, className, onRate, onResolve }: Re
   </>
 }
 
-function RecallCard({ word, rating, onRate, onResolve }: RecallActions & { word: Vocabulary }) {
+function RecallCard({ word, rating, onRate, onResolve }: RecallActions & { word: ReviewWord }) {
   const heading = useRef<HTMLHeadingElement>(null)
 
   useEffect(() => {
     if (!rating) heading.current?.focus()
-  }, [word.id, rating])
+  }, [word.lemma, rating])
 
   return <article className="review-sheet">
     <h2 className="recall-word" ref={heading} tabIndex={-1} lang="en">{word.lemma}</h2>
@@ -97,9 +112,9 @@ function RecallCard({ word, rating, onRate, onResolve }: RecallActions & { word:
 }
 
 function SpellingCard({ word, onResult, onSaved, onSaving, onOpen }: {
-  word: Vocabulary
+  word: ReviewWord
   onResult: (result: ReviewResult) => void
-  onSaved: (result: ReviewResult) => void
+  onSaved: (ids: number[]) => void
   onSaving: (saving: boolean) => void
   onOpen: (id: number, paragraph?: number) => void
 }) {
@@ -109,7 +124,7 @@ function SpellingCard({ word, onResult, onSaved, onSaving, onOpen }: {
   const [error, setError] = useState('')
   const field = useRef<HTMLInputElement>(null)
   const feedback = useRef<HTMLDivElement>(null)
-  const example = word.examples[0]
+  const example = word.dueSenses[0].examples[0]
   const expected = example?.surface ?? word.lemma
   const answerLabel = /\s/.test(expected) ? '填入原短语' : '填入原词'
   const characters = Array.from(example?.sentence ?? '')
@@ -128,11 +143,9 @@ function SpellingCard({ word, onResult, onSaved, onSaving, onOpen }: {
     onSaving(true)
     setError('')
     try {
-      const saved = await api<ReviewResult>('/review/' + word.id, 'POST', {
-        rating: 'known', answer: value, due: word.due, streak: word.streak,
-      })
+      const saved = await submitReview(word, { rating: 'known', answer: value })
       setResult(saved)
-      onSaved(saved)
+      onSaved(word.dueSenses.map(sense => sense.id))
     } catch (failure) {
       setError(errorText(failure))
     } finally {
@@ -145,12 +158,12 @@ function SpellingCard({ word, onResult, onSaved, onSaving, onOpen }: {
     <h2 className="review-label">{example?.paragraph === -1 ? '标题填空' : '原句填空'}</h2>
     <p className="cloze" lang={example ? 'en' : undefined}>{example ?
       <>{prefix}<mark>{result ? expected : '_____'}</mark>{suffix}</> : '根据释义写出单词。'}</p>
-    <ReviewMeaning word={word} />
+    <ReviewMeanings word={word} />
     {result ? <div className="spelling-feedback" ref={feedback} tabIndex={-1}>
       <p className="answer-line" role="status">
         {result.correct ? <span className="spelling-correct"><Check size={17} className="spelling-check" aria-hidden="true" />拼写正确。</span> :
           <>正确答案为 <strong lang="en">{expected}</strong>。</>}
-        下次复习 <time dateTime={result.due}>{result.due}</time>。
+        下次复习 <time dateTime={result.next_due}>{result.next_due}</time>。
       </p>
       {example && <Button variant="text" onClick={() => onOpen(example.article_id, example.paragraph)}>
         查看原文 <ArrowUpRight size={14} aria-hidden="true" />
@@ -171,7 +184,7 @@ function Flashcards({ group, cards, busy, error, onPick, onRate, onResolve, onCl
   cards: FlashEntry[]
   busy: boolean
   error: string
-  onPick: (id: number) => void
+  onPick: (lemma: string) => void
   onRate: (rating: ReviewRating) => void
   onResolve: (remembered: boolean) => void
   onClose: () => void
@@ -183,7 +196,7 @@ function Flashcards({ group, cards, busy, error, onPick, onRate, onResolve, onCl
   const summary = useRef<HTMLDivElement>(null)
   const total = group?.total ?? cards.length
   const completed = total - cards.length - (group?.retry.length ?? 0)
-  const current = cards.find(({ word }) => word.id === group?.selected)?.word
+  const current = cards.find(({ word }) => word.lemma === group?.selected)?.word
   const rating = group?.rating
 
   useEffect(() => {
@@ -208,8 +221,8 @@ function Flashcards({ group, cards, busy, error, onPick, onRate, onResolve, onCl
       <div className="flash-desk" inert={!!current} aria-hidden={current ? true : undefined}>
         <p>选一张卡，先回想词义。模糊或忘记的词会在下一小轮再出现。</p>
         <div className="flash-deck">
-          {cards.map(({ word }, index) => <button className="flash-back" type="button" key={word.id} ref={index === 0 ? first : undefined}
-            aria-label={`翻开第 ${index + 1} 张卡片`} onClick={() => onPick(word.id)}>
+          {cards.map(({ word }, index) => <button className="flash-back" type="button" key={word.lemma} ref={index === 0 ? first : undefined}
+            aria-label={`翻开第 ${index + 1} 张卡片`} onClick={() => onPick(word.lemma)}>
             <span aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
           </button>)}
         </div>
@@ -234,11 +247,12 @@ function ReviewEmpty({ onRead }: { onRead: () => void }) {
   </Empty>
 }
 
-export function Review({ queue, onOpen, onRead, onRated }: {
+export function Review({ queue, vocabulary, onOpen, onRead, onRated }: {
   queue: Vocabulary[]
+  vocabulary: Vocabulary[]
   onOpen: (id: number, paragraph?: number) => void
   onRead: () => void
-  onRated: (word: Pick<Vocabulary, 'id'>) => void
+  onRated: (ids: number[]) => void
 }) {
   const [groupSize, setGroupSize] = useState(loadGroupSize)
   const [settings, setSettings] = useState(false)
@@ -249,8 +263,14 @@ export function Review({ queue, onOpen, onRead, onRated }: {
   const [flash, setFlash] = useState<FlashGroup>()
   const [saving, setSaving] = useState(false)
   const [flashError, setFlashError] = useState('')
-  const flashCards = flash?.remaining ?? queue.slice(0, groupSize).map(word => ({ word, needsRetry: false }))
-  const words = group?.words ?? queue.slice(0, groupSize)
+  const reviewWords = useMemo(() => {
+    const saved = new Map(groupVocabulary(vocabulary).map(({ lemma, senses }) => [lemma, senses]))
+    return groupVocabulary(queue).map(({ lemma, senses: dueSenses }) => ({
+      lemma, senses: saved.get(lemma) ?? dueSenses, dueSenses,
+    }))
+  }, [queue, vocabulary])
+  const flashCards = flash?.remaining ?? reviewWords.slice(0, groupSize).map(word => ({ word, needsRetry: false }))
+  const words = group?.words ?? reviewWords.slice(0, groupSize)
   const recall = group?.recall ?? { round: 1, remaining: words, retry: [] }
   const recallWord = recall.remaining[0]
   const spelled = group?.spelling ?? []
@@ -282,19 +302,19 @@ export function Review({ queue, onOpen, onRead, onRated }: {
     setMode(next)
   }
 
-  function pickFlash(id: number) {
+  function pickFlash(lemma: string) {
     setFlash({
       ...(flash ?? { total: flashCards.length, remaining: flashCards, retry: [] }),
-      selected: id, rating: undefined,
+      selected: lemma, rating: undefined,
     })
   }
 
   async function advanceFlash(remembered: boolean) {
     if (!flash?.rating || saving) return
-    const entry = flash.remaining.find(({ word }) => word.id === flash.selected)
+    const entry = flash.remaining.find(({ word }) => word.lemma === flash.selected)
     if (!entry) return
     const { word } = entry
-    const remaining = flash.remaining.filter(card => card.word.id !== word.id)
+    const remaining = flash.remaining.filter(card => card.word.lemma !== word.lemma)
     const retry = remembered ? flash.retry : [...flash.retry, { ...entry, needsRetry: true }]
     const repeat = !remaining.length && retry.length > 0
     const next = { total: flash.total, remaining: repeat ? retry : remaining, retry: repeat ? [] : retry }
@@ -305,9 +325,9 @@ export function Review({ queue, onOpen, onRead, onRated }: {
     setSaving(true)
     setFlashError('')
     try {
-      await api('/review/' + word.id, 'POST', { remembered: !entry.needsRetry, due: word.due, streak: word.streak })
+      await submitReview(word, { remembered: !entry.needsRetry })
       setFlash(next)
-      onRated(word)
+      onRated(word.dueSenses.map(sense => sense.id))
     } catch (failure) {
       setFlashError(errorText(failure))
     } finally {
@@ -340,13 +360,13 @@ export function Review({ queue, onOpen, onRead, onRated }: {
       <button type="button" aria-pressed={mode === 'flashcards'} disabled={saving} onClick={() => selectMode('flashcards')}>翻卡模式</button>
     </div>
     <div className="review-overview">
-      <p>今日待复习 {queue.length} 词 · 每组 {groupSize} 词</p>
+      <p>今日待复习 {reviewWords.length} 词 · 每组 {groupSize} 词</p>
       {mode === 'classic' && words.length > 0 && <p>本组 {words.length} 词</p>}
     </div>
     {mode === 'flashcards' ? <Flashcards group={flash} cards={flashCards} busy={saving} error={flashError}
       onPick={pickFlash} onRate={rating => setFlash(current => current && { ...current, rating })}
       onClose={() => { setFlashError(''); setFlash(current => current && { ...current, selected: undefined, rating: undefined }) }}
-      onResolve={remembered => void advanceFlash(remembered)} onNext={queue.length ? () => setFlash(undefined) : undefined} onRead={onRead} /> : <>
+      onResolve={remembered => void advanceFlash(remembered)} onNext={reviewWords.length ? () => setFlash(undefined) : undefined} onRead={onRead} /> : <>
     {words.length > 0 && <>
       <div className="review-stage">
         <span aria-current={!ready ? 'step' : undefined}>1. 认词</span>
@@ -359,12 +379,12 @@ export function Review({ queue, onOpen, onRead, onRated }: {
         value={ready ? spelled.length : recognized} max={words.length} />
     </>}
     {recallWord ? <RecallCard word={recallWord} rating={recall.rating} onRate={rate} onResolve={advanceRecall} /> :
-      ready && spellingWord ? <SpellingCard key={spellingWord.id} word={spellingWord} onOpen={onOpen} onSaved={onRated} onSaving={setSaving}
+      ready && spellingWord ? <SpellingCard key={spellingWord.lemma} word={spellingWord} onOpen={onOpen} onSaved={onRated} onSaving={setSaving}
         onResult={result => setGroup(current => current && { ...current, spelling: [...current.spelling, result] })} /> :
       finished ? <div ref={summary} tabIndex={-1}>
         <Empty title={`本组已完成，共 ${words.length} 词`}>
           <p>拼写正确 {correct} 词 · 明天重练 {spelled.length - correct} 词</p>
-          {queue.length ? <Button variant="primary" onClick={() => setGroup(undefined)}>开始下一组</Button> :
+          {reviewWords.length ? <Button variant="primary" onClick={() => setGroup(undefined)}>开始下一组</Button> :
             <Button onClick={onRead}>去读文章</Button>}
         </Empty>
       </div> : <ReviewEmpty onRead={onRead} />}

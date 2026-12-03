@@ -66,7 +66,7 @@ export type Vocabulary = {
   examples: Example[]
 }
 export type ReviewRating = 'known' | 'fuzzy' | 'forgot'
-export type ReviewResult = Vocabulary & { correct: boolean; interval_days: number }
+export type ReviewResult = Vocabulary & { correct: boolean | null; interval_days: number; next_due: string }
 export type Activity = {
   today: string
   days: number

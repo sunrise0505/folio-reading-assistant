@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { filterVocabulary, vocabularyCsv } from '../frontend/src/vocabulary.ts'
+import { filterVocabulary, groupVocabulary, vocabularyCsv } from '../frontend/src/vocabulary.ts'
 
 function word(id, overrides = {}) {
   return {
@@ -29,6 +29,16 @@ test('orders overdue dates before future dates and uses stable ID tie breakers',
   assert.deepEqual(filterVocabulary(words, { ...filters, sort: 'due' }).map(item => item.id), [2, 1, 3, 4])
   const alphabetical = [word(1, { lemma: 'zebra' }), word(2, { lemma: 'apple' })]
   assert.deepEqual(filterVocabulary(alphabetical, { ...filters, sort: 'alphabetical' }).map(item => item.id), [2, 1])
+})
+
+test('groups senses by lemma while preserving the order of the sorted results', () => {
+  const first = word(3, { lemma: 'hold', meaning: '维持' })
+  const second = word(2, { lemma: 'water', meaning: '水' })
+  const third = word(1, { lemma: 'hold', meaning: '握住' })
+  assert.deepEqual(groupVocabulary([first, second, third]), [
+    { lemma: 'hold', senses: [first, third] },
+    { lemma: 'water', senses: [second] },
+  ])
 })
 
 test('CSV preserves Unicode, commas, quotes and multiline notes', () => {

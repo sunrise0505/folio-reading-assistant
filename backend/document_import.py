@@ -16,13 +16,10 @@ from pypdf.errors import PyPdfError
 from pypdf.generic import Destination
 
 from .pdf_ocr import PdfOCRError, pdf_ocr
-from .exam_import import extract_exam_articles
 from .reading import WORD
 
 DocumentFormat = Literal["txt", "md", "docx", "pdf"]
-ExtractionMode = Literal["auto", "exam"]
-MAX_FILE_BYTES = 10_000_000
-MAX_TEXT_FILE_BYTES = 400_000
+UPLOAD_LIMITS_KB: dict[DocumentFormat, int] = {"txt": 400, "md": 400, "docx": 10_000, "pdf": 50_000}
 MAX_ARTICLE_LENGTH = 100_000
 MAX_PDF_PAGES = 100
 MAX_EXPANDED_DOCX_BYTES = 40_000_000
@@ -81,14 +78,13 @@ def docx_blocks(source: BytesIO) -> Iterator[Block]:
                     yield Block(text)
 
 
-def pdf_preview(source: BytesIO, mode: ExtractionMode = "auto") -> dict:
+def pdf_preview(source: BytesIO) -> dict:
     reader = PdfReader(source)
     if reader.is_encrypted:
         raise DocumentImportError("PDF 有加密保护，请上传解除保护的副本。")
     if len(reader.pages) > MAX_PDF_PAGES:
         raise DocumentImportError(f"PDF 超过 {MAX_PDF_PAGES} 页，请拆分后上传。")
     pages = []
-    page_texts = []
     ocr_pages = []
     length = 0
     recognize = None
@@ -108,7 +104,6 @@ def pdf_preview(source: BytesIO, mode: ExtractionMode = "auto") -> dict:
                 if length > MAX_ARTICLE_LENGTH + 2:
                     raise DocumentImportError("提取的正文超过 10 万字符，请拆分后上传。")
                 pages.append(blocks)
-                page_texts.append(text or "")
     except PdfOCRError as error:
         raise DocumentImportError(str(error)) from error
 
@@ -118,9 +113,6 @@ def pdf_preview(source: BytesIO, mode: ExtractionMode = "auto") -> dict:
     bookmarked = bookmarked_articles(reader, pages)
     if bookmarked:
         preview["articles"] = bookmarked
-    exam = extract_exam_articles(page_texts, required=mode == "exam")
-    if exam:
-        preview.update(exam)
     return preview
 
 
@@ -216,7 +208,7 @@ def assemble_preview(blocks: Iterable[Block], format: DocumentFormat) -> dict:
     return {"body": body, "articles": suggest_articles(parts)}
 
 
-def extract_document(data: bytearray, format: DocumentFormat, mode: ExtractionMode = "auto") -> dict:
+def extract_document(data: bytearray, format: DocumentFormat) -> dict:
     if format in {"txt", "md"}:
         try:
             text = data.decode("utf-8-sig")
@@ -226,21 +218,13 @@ def extract_document(data: bytearray, format: DocumentFormat, mode: ExtractionMo
             raise DocumentImportError("提取的正文超过 10 万字符，请拆分后上传。")
         preview = assemble_preview(text_blocks(text, markdown=format == "md"), format)
         preview["body"] = text
-        exam = extract_exam_articles([text], required=mode == "exam")
-        if exam:
-            preview.update(exam)
         return preview
 
     try:
         with BytesIO(data) as source:
             if format == "pdf":
-                return pdf_preview(source, mode)
-            blocks = list(docx_blocks(source))
-            preview = assemble_preview(blocks, format)
-            exam = extract_exam_articles(["\n\n".join(block.text for block in blocks)], required=mode == "exam")
-            if exam:
-                preview.update(exam)
-            return preview
+                return pdf_preview(source)
+            return assemble_preview(docx_blocks(source), format)
     except DocumentImportError:
         raise
     except (BadZipFile, PackageNotFoundError, XMLSyntaxError, PyPdfError, ValueError, KeyError, OSError) as error:

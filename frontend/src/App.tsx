@@ -8,7 +8,7 @@ import { ArticleCover, articleCoverImage } from './ArticleCover'
 import { ImportForm } from './ImportForm'
 import { Reader } from './Reader'
 import { Review } from './Review'
-import { filterVocabulary, vocabularyCsv } from './vocabulary'
+import { filterVocabulary, groupVocabulary, vocabularyCsv } from './vocabulary'
 import type { VocabularyFilters } from './vocabulary'
 import { Button, Empty, IconButton, Modal, PageHeading, SearchField, Tag } from './ui'
 
@@ -157,7 +157,7 @@ function ArticleLibrary({ articles, activity, count, dueCount, filter, sort, onF
             </section>}
             <section>
               <h2 className="library-label">今日复习</h2>
-              <p className="review-count"><strong>{dueCount}</strong> 个待复习义项</p>
+              <p className="review-count"><strong>{dueCount}</strong> 个待复习词汇</p>
               <Button variant="text" onClick={() => onNavigate('review')}>{dueCount ? '开始复习' : '查看复习'} <ArrowRight size={15} aria-hidden="true" /></Button>
             </section>
             <section>
@@ -227,6 +227,8 @@ function VocabularyList({ words, onChange, onOpen, onRead }: {
   const articles = new Map(words.flatMap(word => word.examples.map(example => [example.article_id, example.title] as const)))
   const activeSource = articles.has(Number(filter)) ? filter : ''
   const shown = filterVocabulary(words, { query, source: activeSource, status, sort })
+  const groups = groupVocabulary(shown)
+  const total = new Set(words.map(word => word.lemma)).size
 
   function exportWords() {
     const url = URL.createObjectURL(new Blob([vocabularyCsv(shown, activeSource)], { type: 'text/csv;charset=utf-8' }))
@@ -272,7 +274,7 @@ function VocabularyList({ words, onChange, onOpen, onRead }: {
   }
 
   return <div className="page-content inner-page">
-    <PageHeading label="Vocabulary" title="生词本"><p>{words.length} 个收藏义项</p></PageHeading>
+    <PageHeading label="Vocabulary" title="生词本"><p>{total} 个收藏词汇</p></PageHeading>
     <VocabularyExamStats words={words} />
     <div className="list-controls vocabulary-controls">
       <SearchField label="搜索生词" placeholder="搜索单词、释义或备注" value={query} onChange={event => setQuery(event.target.value)} />
@@ -285,7 +287,7 @@ function VocabularyList({ words, onChange, onOpen, onRead }: {
       </select>
     </div>
     <div className="vocabulary-results">
-      <p role="status">显示 {shown.length} / {words.length} 个义项</p>
+      <p role="status">显示 {groups.length} / {total} 个词汇</p>
       <Button disabled={!shown.length} onClick={exportWords}><Download size={16} aria-hidden="true" />导出当前结果</Button>
     </div>
     {exportNotice && <p className="muted vocabulary-export-notice" role="status">{exportNotice}</p>}
@@ -294,42 +296,51 @@ function VocabularyList({ words, onChange, onOpen, onRead }: {
       {words.length ? <Button variant="text" onClick={() => { setQuery(''); setFilter(''); setStatus('') }}>清除筛选</Button> :
         <Button onClick={onRead}>去读文章</Button>}
     </Empty> : <div className="word-list">
-      <div className="word-index-heading" aria-hidden="true"><span>单词与释义</span><span>原句与来源</span><span>学习记录</span></div>
-      {shown.map(word => <article className="word-row" key={word.id}>
-        <div className="word-term">
-          <h2 lang="en">{word.lemma}</h2>
-          {!!word.parts_of_speech?.length && <div className="word-tags">
-            {word.parts_of_speech.map(pos => <Tag key={pos} tone={pos === '名词' ? 'green' : pos.endsWith('动词') ? 'warm' : 'blue'}>{pos}</Tag>)}
-          </div>}
-          <p>{word.meaning}</p>
-        </div>
-        <div className="word-context">
-          {word.examples.filter(example => !activeSource || String(example.article_id) === activeSource).map(example =>
-            <div className="saved-example" key={[example.article_id, example.paragraph, example.start, example.sentence].join('|')}>
-              <blockquote lang="en">{example.sentence}</blockquote>
-              <Button variant="text" onClick={() => onOpen(example.article_id, example.paragraph)}>{example.title}{example.paragraph === -1 ? ' · 标题' : ''} <ArrowUpRight size={13} aria-hidden="true" /></Button>
-            </div>
-          )}
-          {word.note && <p className="word-note">{word.note}</p>}
-        </div>
-        <div className="word-record">
-          <p className={word.status === '已掌握' ? 'complete-state' : ''}>{word.status}</p>
-          <p>下次复习 <time dateTime={word.due}>{word.due}</time></p>
-          <div className="word-actions">
-            <Button variant="text" onClick={() => { setError(''); setEdit(word) }}>编辑</Button>
-            <IconButton aria-label={'删除 ' + word.lemma} title="删除" onClick={() => { setError(''); setDeleting(word) }}><Trash2 size={16} /></IconButton>
-          </div>
+      <div className="word-index-heading" aria-hidden="true"><span>单词</span><span>释义</span></div>
+      {groups.map(({ lemma, senses }) => <article className="word-row" key={lemma}>
+        <h2 className="word-term" lang="en">{lemma}</h2>
+        <div>
+          <ul className="word-meanings">
+            {senses.map(word => <li className="word-definition" key={word.id}>
+              {word.parts_of_speech?.map(pos => <Tag key={pos} tone={pos === '名词' ? 'green' : pos.endsWith('动词') ? 'warm' : 'blue'}>{pos}</Tag>)}
+              <span>{word.meaning}</span>
+            </li>)}
+          </ul>
+          <details className="word-details">
+            <summary>出处与学习记录</summary>
+            <ul className="word-meanings">
+              {senses.map(word => <li className="word-sense" key={word.id}>
+                {senses.length > 1 && <p className="word-sense-title">{word.meaning}</p>}
+                {word.examples.filter(example => !activeSource || String(example.article_id) === activeSource).map(example =>
+                  <div className="saved-example" key={[example.article_id, example.paragraph, example.start, example.sentence].join('|')}>
+                    <blockquote lang="en">{example.sentence}</blockquote>
+                    <Button variant="text" onClick={() => onOpen(example.article_id, example.paragraph)}>{example.title}{example.paragraph === -1 ? ' · 标题' : ''} <ArrowUpRight size={13} aria-hidden="true" /></Button>
+                  </div>
+                )}
+                {word.note && <p className="word-note">{word.note}</p>}
+                <div className="word-record">
+                  <p className={word.status === '已掌握' ? 'complete-state' : ''}>{word.status}</p>
+                  <p>下次复习 <time dateTime={word.due}>{word.due}</time></p>
+                </div>
+                <div className="word-actions">
+                  <Button variant="text" aria-label={'编辑义项 ' + word.meaning} onClick={() => { setError(''); setEdit(word) }}>编辑</Button>
+                  <IconButton aria-label={'删除义项 ' + word.meaning} title="删除义项" onClick={() => { setError(''); setDeleting(word) }}><Trash2 size={16} /></IconButton>
+                </div>
+              </li>)}
+            </ul>
+          </details>
         </div>
       </article>)}
     </div>}
     {edit && <Modal title={'编辑 ' + edit.lemma} close={() => setEdit(undefined)}><form className="form-stack" onSubmit={save}>
+      <p>{edit.meaning}</p>
       <label className="field">掌握度<select value={edit.status} onChange={event => setEdit({ ...edit, status: event.target.value as Mastery })}><option>学习中</option><option>已掌握</option></select></label>
       <label className="field">备注<textarea rows={4} maxLength={1500} value={edit.note} onChange={event => setEdit({ ...edit, note: event.target.value })} /></label>
       {error && <p role="alert" className="form-error">{error}</p>}
       <div className="modal-actions"><Button variant="primary" type="submit" disabled={busy}>保存修改</Button></div>
     </form></Modal>}
     {deleting && <Modal title={'删除 ' + deleting.lemma + '？'} close={() => setDeleting(undefined)}>
-      <p className="muted">该义项的原句、备注和复习安排也会被删除。</p>
+      <p className="muted">「{deleting.meaning}」的原句、备注和复习安排也会被删除。</p>
       {error && <p role="alert" className="form-error">{error}</p>}
       <div className="modal-actions"><Button onClick={() => setDeleting(undefined)}>取消</Button><Button variant="danger" disabled={busy} onClick={() => void remove()}>删除</Button></div>
     </Modal>}
@@ -503,7 +514,7 @@ export function App() {
           <PageHeading title="文章库" />
           <p className="library-loading muted" role="status">正在读取文章…</p>
         </div> :
-        view === 'library' ? <ArticleLibrary key={libraryRevision} articles={articles} activity={activity} count={words.length} dueCount={queue.length}
+        view === 'library' ? <ArticleLibrary key={libraryRevision} articles={articles} activity={activity} count={words.length} dueCount={new Set(queue.map(word => word.lemma)).size}
           filter={articleFilter} sort={articleSort} onFilter={setArticleFilter} onSort={setArticleSort} onFavorite={setArticleFavorite}
           onNavigate={navigate} onOpen={id => void openArticle(id)} onImport={() => setImporting(true)} onRemove={id => {
             setArticles(previous => previous.filter(article => article.id !== id))
@@ -513,8 +524,9 @@ export function App() {
         view === 'activity' ? <Calendar activity={activity} /> : null
       }
       {!loading && view === 'review' && <div hidden={!!reader}>
-        <Review key={reviewVisit} queue={queue} onOpen={(id, paragraph) => void openArticle(id, paragraph)} onRead={() => navigate('library')} onRated={result => {
-          setQueue(previous => previous.filter(word => word.id !== result.id))
+        <Review key={reviewVisit} queue={queue} vocabulary={words} onOpen={(id, paragraph) => void openArticle(id, paragraph)} onRead={() => navigate('library')} onRated={ids => {
+          const reviewed = new Set(ids)
+          setQueue(previous => previous.filter(word => !reviewed.has(word.id)))
           void refresh()
         }} />
       </div>}
