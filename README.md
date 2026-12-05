@@ -157,8 +157,10 @@ npm.cmd --prefix frontend run build
 | 材料 | 仓库位置 |
 | --- | --- |
 | 开发文档 | [Word 提交版](docs/拾页FOLIO项目开发与验收文档.docx) · [Markdown 阅读版](docs/PROJECT.md) |
-| 演示视频 | `docs/demo.mp4` |
+| 演示视频 | [拾页功能演示（MP4，5 分 25 秒）](docs/demo.mp4) |
 | 成员参与度排名 | [成员排名与分工](docs/CONTRIBUTORS.md) |
+
+演示视频使用较早版本的界面和示例数据。当前提交版首次启动提供三篇原创样文，复现流程见[使用方式](#使用方式)。
 
 上传项目根目录的 `README.md`、`docs/`、`backend/`、`frontend/`、`scripts/`、`tests/`、`requirements*.txt` 和 `.gitignore`。**`backend/data/` 是随项目提供的样文、词表和许可所必需的目录。** 包管理器使用 `requirements.lock.txt` 与 `frontend/package-lock.json` 重建依赖。
 
